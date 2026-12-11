@@ -1,4 +1,4 @@
 using './storage.bicep'
 
-param storageName = 'bookmgmt2311'
+param storageName = 'book_management_bicep'
 param location = 'eastus'

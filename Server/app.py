@@ -5,7 +5,20 @@ import sqlite3
 import os
 
 app = Flask(__name__)
-CORS(app)
+CORS(
+    app,
+    resources={
+        r"/*": {
+            "origins": [
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "http://20.127.4.162:5173"
+            ]
+        }
+    },
+    methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"]
+)
 
 DB_PATH = os.path.join(os.path.dirname(__file__), 'books.db')
 
@@ -167,4 +180,5 @@ def handle_server_error(error):
 
 if __name__ == '__main__':
     init_db()
-    app.run(debug=True, port=5001)
+   # app.run(debug=True, port=5001)
+    app.run(host="0.0.0.0", port=5001, debug=True)

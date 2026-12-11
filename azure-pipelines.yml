@@ -1,0 +1,136 @@
+trigger:
+  - main
+
+variables:
+  pythonVersion: '3.11'
+  nodeVersion: '20.x'
+  apiUrl: 'http://20.127.4.162:5001'
+  vmSshService: 'book-app-vm-ssh'
+  deployHome: '/home/azureuser'
+
+stages:
+  - stage: Validate
+    displayName: Test and build
+    jobs:
+      - job: Tests
+        displayName: Pytest, Newman, and client build
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(pythonVersion)
+            displayName: Use Python $(pythonVersion)
+
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(nodeVersion)
+            displayName: Use Node.js $(nodeVersion)
+
+          - script: |
+              python -m pip install --upgrade pip
+              python -m pip install -r Server/requirements.txt
+              python -m pytest Server/tests/pytest/ -v \
+                --json-report \
+                --json-report-file="$(Agent.TempDirectory)/pytest-report.json" \
+                --tb=short
+            displayName: Run pytest
+
+          - script: |
+              set -euo pipefail
+              cd Server
+              nohup python app.py > "$(Agent.TempDirectory)/book-api.log" 2>&1 < /dev/null &
+              curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
+                http://127.0.0.1:5001/health
+              cd tests/postman_newman
+              npm ci
+              npm test
+            displayName: Run Newman API tests
+
+          - script: |
+              npm ci
+              npm run build
+              mkdir -p "$(Build.ArtifactStagingDirectory)/frontend"
+              cp -R dist/. "$(Build.ArtifactStagingDirectory)/frontend/"
+            workingDirectory: Client
+            env:
+              VITE_API_URL: $(apiUrl)
+            displayName: Build React client
+
+          - script: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/backend"
+              cp Server/app.py Server/requirements.txt "$(Build.ArtifactStagingDirectory)/backend/"
+            displayName: Stage Flask API
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/backend
+              artifact: backend
+            displayName: Publish backend artifact
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/frontend
+              artifact: frontend
+            displayName: Publish frontend artifact
+
+  - stage: Deploy
+    displayName: Deploy to Azure VM
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: DeployApp
+        displayName: Deploy Flask API and React client
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              artifact: backend
+              path: $(Pipeline.Workspace)/backend
+            displayName: Download backend artifact
+
+          - task: CopyFilesOverSSH@0
+            inputs:
+              sshEndpoint: $(vmSshService)
+              sourceFolder: $(Pipeline.Workspace)/backend
+              contents: '**'
+              targetFolder: $(deployHome)/book-management/Server
+              cleanTargetFolder: false
+              overwrite: true
+            displayName: Copy API files to Azure VM
+
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              artifact: frontend
+              path: $(Pipeline.Workspace)/frontend
+            displayName: Download frontend artifact
+
+          - task: CopyFilesOverSSH@0
+            inputs:
+              sshEndpoint: $(vmSshService)
+              sourceFolder: $(Pipeline.Workspace)/frontend
+              contents: '**'
+              targetFolder: $(deployHome)/book-management/Client/dist
+              cleanTargetFolder: true
+              overwrite: true
+            displayName: Copy frontend build to Azure VM
+
+          - task: SSH@0
+            inputs:
+              sshEndpoint: $(vmSshService)
+              runOptions: inline
+              inline: |
+                set -e
+                cd $(deployHome)/book-management/Server
+                python3 -m venv .venv
+                ./.venv/bin/python -m pip install --upgrade pip
+                ./.venv/bin/pip install -r requirements.txt
+                sudo systemctl restart book-management-api
+                sudo nginx -t
+                sudo systemctl reload nginx
+                curl --fail --silent --show-error http://127.0.0.1:5001/health
+                curl --fail --silent --show-error --output /dev/null http://127.0.0.1:5173/
+            displayName: Restart API and reload frontend
